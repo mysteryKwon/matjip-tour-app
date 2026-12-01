@@ -13,7 +13,7 @@
  * "범위 크기가 잘못됨" 문제를 구조적으로 방지)
  */
 
-var APP_VERSION = '1.0.17';
+var APP_VERSION = '1.0.18';
 
 var VISIT_SHEET_NAME = '방문기록';
 var GROUP_SHEET_NAME = '그룹';
@@ -91,6 +91,9 @@ function doPost(e) {
       case 'ensureHeaders':
         ensureHeaders_();
         result = { ok: true };
+        break;
+      case 'regeocodeVisits':
+        result = Object.assign({ ok: true }, regeocodeMissing_());
         break;
       default:
         result = { ok: false, error: 'Unknown POST action: ' + action };
@@ -280,6 +283,91 @@ function findVisitRow_(sheet, colMap, id) {
   return -1;
 }
 
+/**
+ * 지오코딩 - 장소명을 위도/경도로 변환 (여행이력 앱과 동일한 방식)
+ * -------------------------------------------------
+ * v1.0.18부터 지오코딩을 브라우저(JS) 대신 여기 서버(Apps Script)에서 처리합니다.
+ * - 브라우저에 노출되는 구글맵 API 키에는 더 이상 Geocoding API 권한이 필요 없고
+ *   (지도를 그리는 Maps JavaScript API만 있으면 됨), 결제 계정 등록 없이도 동작합니다.
+ * 1) 국내 맛집 앱이므로 지역을 '대한민국(KR)'으로 지정해 검색 정확도를 높임
+ * 2) 1차 시도가 실패하면 장소명 뒤에 "대한민국"을 붙여 한 번 더 시도
+ * 3) 그래도 실패하면 이유를 함께 반환
+ */
+function geocodeLocation_(place) {
+  if (!place) return { lat: '', lng: '', reason: 'empty' };
+  var geocoder = Maps.newGeocoder().setRegion('KR');
+  var attempt = function (query) {
+    try {
+      var result = geocoder.geocode(query);
+      if (result.status === 'OK' && result.results && result.results.length > 0) {
+        var loc = result.results[0].geometry.location;
+        return { lat: loc.lat, lng: loc.lng };
+      }
+      return { error: result.status || '결과 없음' };
+    } catch (e) {
+      return { error: e.message };
+    }
+  };
+
+  var r = attempt(place);
+  if (r.lat !== undefined) return r;
+
+  var firstError = r.error;
+  if (place.indexOf('대한민국') === -1) {
+    r = attempt(place + ' 대한민국');
+    if (r.lat !== undefined) return r;
+  }
+
+  return { lat: '', lng: '', reason: firstError || r.error || '알 수 없음' };
+}
+
+/** 셀 값이 실제로 유효한 위도/경도 숫자인지 판단 (날짜 서식 오염 등을 자동으로 "유효하지 않음"으로 처리) */
+function isValidLatLng_(value, maxAbs) {
+  return typeof value === 'number' && isFinite(value) && Math.abs(value) <= maxAbs;
+}
+
+/**
+ * 위도/경도가 비어있거나 유효하지 않은 기존 방문기록들만 골라 다시 지오코딩을 시도함
+ * (설정 탭 "위치 좌표 없는 기록 다시 찾기" 버튼에서 호출 — 여행이력 앱과 동일한 방식)
+ */
+function regeocodeMissing_() {
+  var sheet = getOrCreateSheet_(VISIT_SHEET_NAME, VISIT_HEADERS);
+  var colMap = getColMap_(sheet);
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return { updated: 0, stillMissing: 0, total: 0, failures: [] };
+
+  var LOC_COL = colMap['위치'];
+  var LAT_COL = colMap['위도'];
+  var LNG_COL = colMap['경도'];
+  var rows = sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn()).getValues();
+  var updated = 0, stillMissing = 0, total = 0;
+  var failures = [];
+
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    var latValid = isValidLatLng_(row[LAT_COL - 1], 90);
+    var lngValid = isValidLatLng_(row[LNG_COL - 1], 180);
+    if (latValid && lngValid) continue; // 이미 유효한 좌표가 있으면 건너뜀
+
+    var place = row[LOC_COL - 1];
+    if (!place) continue; // 위치(주소) 자체가 없는 행은 대상에서 제외
+
+    total++;
+    var geo = geocodeLocation_(place);
+    if (geo.lat !== '' && geo.lng !== '') {
+      sheet.getRange(i + 2, LAT_COL).setNumberFormat('0.000000').setValue(geo.lat);
+      sheet.getRange(i + 2, LNG_COL).setNumberFormat('0.000000').setValue(geo.lng);
+      updated++;
+    } else {
+      stillMissing++;
+      failures.push({ place: place, reason: geo.reason || '알 수 없음' });
+    }
+    Utilities.sleep(150); // Geocoder 호출 사이 짧게 대기
+  }
+
+  return { updated: updated, stillMissing: stillMissing, total: total, failures: failures.slice(0, 10) };
+}
+
 function addVisit_(visit) {
   if (!visit) throw new Error('visit 데이터가 없습니다.');
   var sheet = getOrCreateSheet_(VISIT_SHEET_NAME, VISIT_HEADERS);
@@ -293,6 +381,9 @@ function addVisit_(visit) {
   if (Array.isArray(record.사진)) record.사진 = JSON.stringify(record.사진);
   if (Array.isArray(record.카테고리)) record.카테고리 = record.카테고리.join(',');
   if (Array.isArray(record.동행자)) record.동행자 = record.동행자.join(',');
+  var geo = geocodeLocation_(record.위치);
+  record.위도 = geo.lat;
+  record.경도 = geo.lng;
 
   var targetRow = sheet.getLastRow() + 1;
   forceTextFormatForDateCols_(sheet, colMap, targetRow); // setValues보다 먼저 서식을 텍스트로 고정
@@ -323,6 +414,11 @@ function updateVisit_(visit, requester) {
   if (Array.isArray(merged.카테고리)) merged.카테고리 = merged.카테고리.join(',');
   if (Array.isArray(merged.동행자)) merged.동행자 = merged.동행자.join(',');
   coerceDateTextFields_(merged); // 기존 셀이 이미 Date로 오염돼 있었다면 여기서 문자열로 되돌림
+  // 위치가 바뀌었을 수도 있고, 예전에 잘못 저장된 좌표를 고치는 용도로도 쓰이므로
+  // 수정할 때마다 항상 현재 위치 텍스트 기준으로 좌표를 다시 계산한다 (여행이력 앱과 동일)
+  var geo = geocodeLocation_(merged.위치);
+  merged.위도 = geo.lat;
+  merged.경도 = geo.lng;
 
   forceTextFormatForDateCols_(sheet, colMap, rowNum); // setValues보다 먼저 서식을 텍스트로 고정
   var row = objectToRow_(merged, colMap, lastCol);

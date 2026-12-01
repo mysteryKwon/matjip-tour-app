@@ -90,9 +90,8 @@
   .toolbar input[type=text]{flex:1;}
   .empty{text-align:center;color:var(--muted);padding:40px 10px;font-size:13.5px;}
   #mapView{width:100%;height:calc(100vh - 220px);min-height:340px;border-radius:14px;overflow:hidden;background:var(--border);}
-  .mt-leaflet-pin{background:transparent;border:none;}
-  .leaflet-tooltip.mt-leaflet-label{background:#ffffff;color:#241f1c;padding:3px 8px;border-radius:10px;font-size:11.5px;font-weight:700;white-space:nowrap;box-shadow:0 1px 5px rgba(0,0,0,.28);border:1.5px solid #ff7a45;}
-  .leaflet-tooltip.mt-leaflet-label::before{display:none;}
+  /* 지도 마커 위 매장명 이름표 - 구글맵 배경(항상 밝음)과 무관하게 고정 색상으로 표시 */
+  .mt-map-label{background:#ffffff;color:#241f1c;padding:3px 8px;border-radius:10px;box-shadow:0 1px 5px rgba(0,0,0,.28);border:1.5px solid #ff7a45;white-space:nowrap;pointer-events:none;}
   .gallery-group h3{font-size:13.5px;color:var(--muted);margin:16px 0 8px;}
   .gallery-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;}
   .gallery-grid img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;cursor:pointer;}
@@ -137,7 +136,7 @@
 <body>
 
 <header class="topbar">
-  <h1>🍜 맛집투어관리 <span class="ver" id="verTag">v1.0.21</span></h1>
+  <h1>🍜 맛집투어관리 <span class="ver" id="verTag">v1.0.23</span></h1>
   <span id="whoTag" class="ver"></span>
 </header>
 
@@ -211,7 +210,8 @@
   <section class="tab" id="tab-map">
     <h2 class="section-title">방문 지도</h2>
     <div id="mapView"></div>
-    <p id="mapHint" class="empty" hidden>지도를 불러오지 못했습니다. 인터넷 연결을 확인하고 다시 시도해주세요.</p>
+    <p id="mapLegend" class="meta" style="text-align:center;margin-top:10px;color:var(--muted);"></p>
+    <p id="mapHint" class="empty" hidden>지도를 불러오지 못했습니다. config.json의 구글맵 API 키를 확인하거나 인터넷 연결을 확인하고 다시 시도해주세요.</p>
   </section>
 
   <!-- 사진첩 -->
@@ -298,9 +298,9 @@
 /* =========================================================================
    맛집투어관리 앱 — 프론트엔드
    ========================================================================= */
-var APP_VERSION = '1.0.21';
+var APP_VERSION = '1.0.23';
 var CATEGORIES = ['한식','중식','일식','양식','카페·디저트','술집','기타'];
-var CONFIG = { API_URL: '' }; // 지도는 Leaflet+OpenStreetMap(무료, 키 불필요)로 동작하므로 API 키 설정이 필요 없음
+var CONFIG = { API_URL: '', GOOGLE_MAPS_API_KEY: '' };
 var STATE = {
   visits: [],
   groups: [],
@@ -351,6 +351,7 @@ async function loadConfig(){
     var res = await fetch('config.json', {cache:'no-store'});
     var cfg = await res.json();
     CONFIG.API_URL = cfg.API_URL || '';
+    CONFIG.GOOGLE_MAPS_API_KEY = cfg.GOOGLE_MAPS_API_KEY || '';
   }catch(e){
     console.warn('config.json 로드 실패', e);
   }
@@ -607,41 +608,27 @@ function renderPhotoPreview(){
   });
 }
 
-// Leaflet(지도 라이브러리)+OpenStreetMap은 구글지도와 달리 API 키/결제계정 등록이 필요 없는
-// 무료 오픈소스 조합이라, 지도 탭 진입 시 CSS/JS를 한 번만 동적으로 로드해서 공유한다.
-var _leafletPromise = null;
-function loadLeafletLib(){
-  if(_leafletPromise) return _leafletPromise;
-  _leafletPromise = new Promise(function(resolve, reject){
-    if(window.L){ resolve(); return; }
-    var link = document.createElement('link');
-    link.rel = 'stylesheet';
-    link.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
-    document.head.appendChild(link);
+// 구글맵 JS 스크립트를 지도 탭을 열 때 딱 한 번만 동적으로 불러온다 (지도를 "그리는" 용도로만 사용).
+// 키는 여기 코드에 직접 넣지 않고 config.json에서 읽어온다 — 여행이력 앱과 동일한 방식으로 통일
+// (1) 키를 바꿀 때 코드를 다시 배포할 필요가 없고 (2) 이 코드를 템플릿으로 복제/배포할 때
+// 실제 키가 함께 딸려나가는 것을 막기 위함이다.
+// v1.0.23부터 주소→좌표 변환(지오코딩)은 브라우저가 아니라 서버(Code.gs)에서 처리하므로
+// (여행이력 앱과 동일한 방식으로 통일), 이 키에는 Geocoding API 권한이 필요 없고
+// Maps JavaScript API(지도 표시)만 있으면 된다.
+var _mapsScriptPromise = null;
+function loadMapsScript(){
+  if(typeof google !== 'undefined' && google.maps) return Promise.resolve();
+  if(!CONFIG.GOOGLE_MAPS_API_KEY) return Promise.reject(new Error('config.json에 GOOGLE_MAPS_API_KEY가 설정되지 않았어요'));
+  if(_mapsScriptPromise) return _mapsScriptPromise;
+  _mapsScriptPromise = new Promise(function(resolve, reject){
+    window.__onMtMapsLoaded = function(){ resolve(); };
     var s = document.createElement('script');
-    s.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+    s.src = 'https://maps.googleapis.com/maps/api/js?key='+encodeURIComponent(CONFIG.GOOGLE_MAPS_API_KEY)+'&callback=__onMtMapsLoaded';
     s.async = true;
-    s.onload = function(){ resolve(); };
-    s.onerror = function(){ reject(new Error('지도 라이브러리 로드 실패')); };
+    s.onerror = function(){ reject(new Error('구글맵 스크립트 로드 실패')); };
     document.head.appendChild(s);
   });
-  return _leafletPromise;
-}
-
-// 주소 → 위도/경도 지오코딩. OpenStreetMap의 무료 Nominatim 검색 API를 사용하며 API 키가
-// 필요 없다 (실패해도 저장은 계속 진행). Nominatim 이용정책상 과도한 연속 호출은 피해야 해서,
-// 여러 건을 한꺼번에 처리하는 backfillGeoCoordinates()는 호출 사이에 지연을 두고 있다.
-async function geocodeAddress(address){
-  if(!address) return null;
-  try{
-    var url = 'https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=kr&q=' + encodeURIComponent(address);
-    var res = await fetch(url, {headers: {'Accept-Language':'ko'}});
-    var list = await res.json();
-    if(list && list[0]){
-      return {lat: Number(list[0].lat), lng: Number(list[0].lon)};
-    }
-  }catch(e){ console.warn('지오코딩 실패', e); }
-  return null;
+  return _mapsScriptPromise;
 }
 
 async function submitVisit(){
@@ -650,7 +637,7 @@ async function submitVisit(){
   if(!STATE.myName){ toast('설정 탭에서 내 이름을 먼저 저장해주세요'); return; }
 
   var loc = document.getElementById('f_loc').value.trim();
-  var geo = await geocodeAddress(loc);
+  // 주소→좌표 변환(지오코딩)은 저장 요청을 받은 서버(Code.gs)가 처리한다 (여행이력 앱과 동일 방식)
 
   var visit = {
     방문일: document.getElementById('f_date').value,
@@ -658,8 +645,6 @@ async function submitVisit(){
     가게명: name,
     위치: loc,
     전화번호: document.getElementById('f_phone').value.trim(),
-    위도: geo ? geo.lat : '',
-    경도: geo ? geo.lng : '',
     카테고리: STATE.selectedCats.slice(),
     메뉴: document.getElementById('f_menu').value.trim(),
     평점: STATE.rating,
@@ -1113,13 +1098,19 @@ function openLightbox(url){
 // ---------------------------------------------------------------------
 function ensureMap(){
   if(STATE.mapLoaded) return;
-  loadLeafletLib().then(function(){
+  loadMapsScript().then(function(){
     STATE.mapLoaded = true;
-    window.__mtMap = L.map('mapView', { center:[37.5665,126.9780], zoom:11 });
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>'
-    }).addTo(window.__mtMap);
+    window.__mtMap = new google.maps.Map(document.getElementById('mapView'), {
+      center: {lat:36.5, lng:127.8}, // 대한민국 중심 기본값
+      zoom: 7,
+      minZoom: 2, // 이상치 좌표가 섞여도 지도가 극단적으로 축소되지 않도록 하한선
+      mapTypeControl: false,
+      streetViewControl: false,
+      fullscreenControl: false
+    });
+    window.__mtInfoWindow = new google.maps.InfoWindow();
+    // 줌을 바꿀 때마다 모든 마커의 핀 크기·이름표 크기를 다시 계산 (지도에 비례해서 커지고 작아지게)
+    window.__mtMap.addListener('zoom_changed', function(){ STATE.markers.forEach(applyMarkerVisual_); });
     renderMapMarkers();
   }).catch(function(e){
     document.getElementById('mapHint').hidden = false;
@@ -1127,17 +1118,41 @@ function ensureMap(){
   });
 }
 
-// 빨간 핀 모양 SVG 마커 아이콘 (예전 구글 기본 마커와 비슷한 모양). 매번 새로 만들 필요 없이
-// 하나 만들어서 모든 마커가 재사용한다.
-var _pinIcon = null;
-function buildPinIcon(){
-  if(_pinIcon) return _pinIcon;
-  var svg = '<svg width="26" height="36" viewBox="0 0 26 36" xmlns="http://www.w3.org/2000/svg">'+
+// 빨간 핀 모양 SVG 마커 아이콘 (예전 구글 기본 마커와 비슷한 모양)
+var RED_PIN_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="26" height="36" viewBox="0 0 26 36">'+
     '<path d="M13 0C5.8 0 0 5.8 0 13c0 9.7 13 23 13 23s13-13.3 13-23C26 5.8 20.2 0 13 0z" fill="#ff7a45"/>'+
     '<circle cx="13" cy="13" r="5.5" fill="#ffffff"/>'+
-    '</svg>';
-  _pinIcon = L.divIcon({ html: svg, className: 'mt-leaflet-pin', iconSize:[26,36], iconAnchor:[13,36], popupAnchor:[0,-34] });
-  return _pinIcon;
+  '</svg>';
+var RED_PIN_ICON_URL = 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(RED_PIN_SVG);
+// 줌 7을 기준(100%)으로 핀/이름표 크기가 커지고 작아짐 (너무 작아지거나 커지지 않게 하한/상한을 둠)
+var PIN_BASE_W = 26, PIN_BASE_H = 36, PIN_BASE_ANCHOR_X = 13, PIN_BASE_ANCHOR_Y = 36, PIN_BASE_ZOOM = 7;
+function pinScaleForZoom_(zoom){
+  var z = (typeof zoom === 'number') ? zoom : PIN_BASE_ZOOM;
+  return Math.max(0.55, Math.min(1.9, z / PIN_BASE_ZOOM));
+}
+// 마커 1개의 아이콘 크기·앵커·이름표를 현재 지도 줌에 맞춰 다시 계산해 적용
+function applyMarkerVisual_(marker){
+  var scale = pinScaleForZoom_(window.__mtMap.getZoom());
+  var w = Math.round(PIN_BASE_W * scale), h = Math.round(PIN_BASE_H * scale);
+  var anchorX = Math.round(PIN_BASE_ANCHOR_X * scale), anchorY = Math.round(PIN_BASE_ANCHOR_Y * scale);
+  var gap = Math.round(8 * scale);
+  marker.setIcon({
+    url: RED_PIN_ICON_URL,
+    scaledSize: new google.maps.Size(w, h),
+    anchor: new google.maps.Point(anchorX, anchorY),
+    labelOrigin: new google.maps.Point(anchorX, -gap)
+  });
+  var labelText = marker.get('mtLabelText') || '';
+  if(labelText){
+    marker.setLabel({
+      text: labelText,
+      color: '#241f1c',
+      fontWeight: '700',
+      fontSize: Math.max(10, Math.min(16, Math.round(12 * scale))) + 'px',
+      className: 'mt-map-label'
+    });
+  }
 }
 
 // 지도 팝업 클릭 시 → 목록 탭과 동일한 상세보기 모달을 띄운다 (지도에서도 바로 수정/삭제까지 접근)
@@ -1146,8 +1161,8 @@ window.__openVisitFromMap = function(id){
   if(v){ switchToTab('tab-map'); openVisitDetail(v); }
 };
 
-// 지도 앱의 장소 카드 스타일(제목+열기버튼 / 주소 / 아이콘 정보줄)을 참고해서 팝업 구성.
-// 팝업은 항상 흰 배경 말풍선이고, 일부 브라우저의 "웹사이트 강제 다크 테마" 기능이 색을
+// 구글 지도 앱의 장소 카드 스타일(제목+열기버튼 / 주소 / 아이콘 정보줄)을 참고해서 팝업 구성.
+// InfoWindow는 항상 흰 배경 말풍선이고, 일부 브라우저의 "웹사이트 강제 다크 테마" 기능이 색을
 // 덮어쓰는 경우가 있어 모든 색을 라이트 고정값 + !important로 지정한다 (color-scheme:light).
 function buildMapCardHtml(v, visitCount){
   var rows = [];
@@ -1191,40 +1206,56 @@ function buildMapCardHtml(v, visitCount){
 
 function renderMapMarkers(){
   if(!window.__mtMap) return;
-  STATE.markers.forEach(function(m){ window.__mtMap.removeLayer(m); });
+  STATE.markers.forEach(function(m){ m.setMap(null); });
   STATE.markers = [];
-  var positions = [];
 
   // 같은 매장(가게명 기준)에 여러 번 방문한 기록은 마커 하나로 합치고, 그 위에
   // "매장명 · N회" 라벨을 항상 보이게 띄운다. 마커 위치/팝업은 가장 최근 방문 기록을 기준으로 한다.
   var groups = {}; // 가게명 -> [visit, ...]
+  var skipped = 0;
   visibleVisits().forEach(function(v){
-    if(!v.위도 || !v.경도) return;
+    // 위도/경도가 유효 범위를 벗어나거나 (0,0) 근처(지오코딩 실패로 생기는 "널 아일랜드")인 경우는
+    // 지도에서 제외한다 - 이런 값이 섞이면 지도가 극단적으로 축소되어 타일이 안 보일 수 있다.
+    if(!v.위도 || !v.경도){ return; }
+    var lat0 = Number(v.위도), lng0 = Number(v.경도);
+    if(isNaN(lat0) || isNaN(lng0) || lat0 < -90 || lat0 > 90 || lng0 < -180 || lng0 > 180 ||
+       (Math.abs(lat0) < 0.5 && Math.abs(lng0) < 0.5)){ skipped++; return; }
     var key = v.가게명 || '';
     if(!groups[key]) groups[key] = [];
     groups[key].push(v);
   });
 
+  var bounds = new google.maps.LatLngBounds();
+  var positions = [];
   Object.keys(groups).forEach(function(key){
     var visits = groups[key];
     visits.sort(function(a,b){ return (b.방문일+b.방문시간).localeCompare(a.방문일+a.방문시간); });
     var rep = visits[0];
-    var lat = Number(rep.위도), lng = Number(rep.경도);
     var count = visits.length;
+    var pos = {lat:Number(rep.위도), lng:Number(rep.경도)};
 
-    var marker = L.marker([lat,lng], {icon: buildPinIcon(), title: key + ' · 방문 ' + count + '회'}).addTo(window.__mtMap);
-    marker.bindTooltip(escapeHtml(key) + ' · ' + count + '회', {permanent:true, direction:'top', offset:[0,-30], className:'mt-leaflet-label'});
-    marker.bindPopup(buildMapCardHtml(rep, count), {maxWidth:240});
+    var marker = new google.maps.Marker({ position: pos, map: window.__mtMap, title: key + ' · 방문 ' + count + '회' });
+    marker.set('mtLabelText', key + ' · ' + count + '회');
+    applyMarkerVisual_(marker); // 현재 줌에 맞는 크기로 아이콘/이름표 적용
+    marker.addListener('click', function(){
+      window.__mtInfoWindow.setContent(buildMapCardHtml(rep, count));
+      window.__mtInfoWindow.open(window.__mtMap, marker);
+    });
     STATE.markers.push(marker);
 
-    positions.push([lat,lng]);
+    bounds.extend(pos);
+    positions.push(pos);
   });
 
   if(positions.length === 1){
-    window.__mtMap.setView(positions[0], 16);
+    window.__mtMap.setCenter(positions[0]);
+    window.__mtMap.setZoom(16);
   } else if(positions.length > 1){
-    window.__mtMap.fitBounds(L.latLngBounds(positions), {padding:[36,36]});
+    window.__mtMap.fitBounds(bounds, 40);
   }
+
+  document.getElementById('mapLegend').textContent =
+    positions.length + '개 지점 표시 중' + (skipped>0 ? ' (위치를 찾지 못한 '+skipped+'건 제외)' : '');
 }
 
 // 사진 객체의 fileId가 비어있는 매우 오래된 기록을 위해, thumbUrl/url 문자열에
@@ -1465,25 +1496,22 @@ function bindSettingsTab(){
   document.getElementById('btnBackfillGeo').addEventListener('click', backfillGeoCoordinates);
 }
 
-// 위치(주소)는 있지만 위도/경도가 비어있는 기존 기록들을 순회하며 지오코딩 후 서버에 반영
+// 위치(주소)는 있지만 위도/경도가 비어있는(또는 잘못된) 기존 기록들을 서버(Code.gs)가
+// 한 번에 다시 지오코딩하도록 요청한다 (여행이력 앱과 동일한 방식 — 브라우저는 요청만 보냄)
 async function backfillGeoCoordinates(){
-  var targets = STATE.visits.filter(function(v){ return v.위치 && (!v.위도 || !v.경도); });
   var statusEl = document.getElementById('s_geoStatus');
-  if(targets.length===0){ statusEl.textContent = '보정할 기록이 없습니다 (모두 좌표가 있음)'; return; }
-  var ok = 0, fail = 0;
-  for(var i=0;i<targets.length;i++){
-    var v = targets[i];
-    statusEl.textContent = '보정 중… ('+(i+1)+'/'+targets.length+') '+v.가게명;
-    try{
-      var geo = await geocodeAddress(v.위치);
-      if(!geo){ fail++; continue; }
-      await apiPost('updateVisit', {visit:{id:v.id, 위도:geo.lat, 경도:geo.lng}, requester: STATE.myName});
-      ok++;
-    }catch(e){ fail++; }
-    await new Promise(function(r){ setTimeout(r, 250); }); // 지오코딩 요청 속도 조절
+  statusEl.textContent = '보정 중… (서버에서 처리 중입니다, 기록 수에 따라 몇 초~1분 정도 걸릴 수 있어요)';
+  try{
+    var res = await apiPost('regeocodeVisits', {});
+    if(res.total === 0){
+      statusEl.textContent = '보정할 기록이 없습니다 (모두 좌표가 있음)';
+    } else {
+      statusEl.textContent = '완료: '+res.updated+'건 보정, '+res.stillMissing+'건 실패 (총 '+res.total+'건 시도)';
+    }
+    await refreshAll();
+  }catch(e){
+    statusEl.textContent = '보정 요청 실패: ' + e.message;
   }
-  statusEl.textContent = '완료: '+ok+'건 보정, '+fail+'건 실패';
-  await refreshAll();
 }
 
 function renderGroupDetail(){
